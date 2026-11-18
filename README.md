@@ -1,100 +1,150 @@
-# SafePkg (Rust Version)
+# SafePkg
 
-> ⚠️ **Note**: This project is **vibe coded**. Please be aware of this development style and its implications.
-
-A high-performance, memory-safe, and unprivileged sandbox for secure package installation.
+A high-performance, deterministic, and 100% unprivileged dynamic sandbox for secure package installation (`npm`, `yarn`, `pnpm`, `pip`, `cargo`).
 
 ## 🛡️ Overview
 
-`safepkg` protects your system from supply chain attacks by running `npm install`, `yarn install`, and `pip install` inside a dynamic, real-time monitored sandbox.
+`safepkg` protects developer workstations and CI/CD runners from software supply-chain attacks (token harvesting, malicious `postinstall` hooks, obfuscated scripts, and reverse shells) by executing package managers inside a tightly constrained, dynamic sandbox.
 
-Unlike static analysis tools, `safepkg` uses **eBPF** to watch what happens *during* the installation. If a script tries to steal your SSH keys or connect to a suspicious IP, `safepkg` kills the process immediately.
+Unlike passive threat-intel scanners that rely on known CVE databases, `safepkg` enforces **in-kernel isolation, zero-trust network egress controls, and environment sanitization** in real time.
 
-## ✨ Features
+```
++---------------------------------------------------------------------------------------+
+|                                    safepkg CLI                                        |
+|  1. Parse CLI & Resolve Target Manager (npm / yarn / pnpm / pip)                      |
+|  2. Load Hierarchy Config (~/.config/safepkg/config.toml + ./.safepkg.toml)           |
+|  3. Sanitize Ambient Environment (Strip AWS, SSH, NPM tokens, secrets)                |
++---------------------------------------------------------------------------------------+
+                                           |
+                                           v
++---------------------------------------------------------------------------------------+
+|                            Phase 1: Package Fetching Phase                            |
+|  - Namespace: Network Namespace + Mount Namespace (Bubblewrap)                        |
+|  - Network: Isolated through local SOCKS5 / transparent filtering proxy               |
+|  - Access: Allowed domains ONLY (registry.npmjs.org, pypi.org, github.com)            |
+|  - Filesystem: Read-only host, isolated cache directory, strict secret masking        |
++---------------------------------------------------------------------------------------+
+                                           |
+                                           v
++---------------------------------------------------------------------------------------+
+|                    Phase 2: Build & Execution Phase (postinstall / setup.py)           |
+|  - Network: COMPLETE AIR-GAP (Network unshared, loopback only, zero outbound access) |
+|  - Sandbox: Bubblewrap + Landlock LSM (Unprivileged Linux)                            |
+|  - Filesystem: Read-write scoped strictly to `./node_modules` / build dir             |
+|  - Masked: ~/.ssh, ~/.aws, ~/.gnupg, ~/.config, ~/.env -> mapped to empty tmpfs       |
++---------------------------------------------------------------------------------------+
+```
 
-- **Dynamic Sandboxing**: Uses Linux Namespaces (`bubblewrap`) to isolate the filesystem and network.
-- **eBPF Monitoring**: Real-time tracking of every system call spawned by the package manager.
-- **Zero-Day Protection**: Detects malicious behavior even if the package isn't in a database yet.
-- **Memory Safe**: Built 100% in Rust for maximum security and performance.
-- **Unprivileged**: Does not require root to run (uses user namespaces).
+## ✨ Core Pillars
 
-## 🚀 Installation
+- **100% Unprivileged Sandbox**: Operates via unprivileged Linux user namespaces (`bubblewrap`). Does not require `sudo` or host root privileges.
+- **Domain-Filtering Network Proxy**: Restricts outbound HTTP/HTTPS connections strictly to authorized registries (`registry.npmjs.org`, `pypi.org`, `github.com`). Unauthorized domains and direct IP exfiltration attempts are blocked with HTTP 403.
+- **Multi-Phase Air-Gap Protection**: During installation script execution (`postinstall`, `setup.py`), outbound networking can be severed completely so native builds (`node-gyp`, `gcc`) compile offline without exfiltration avenues.
+- **Automated Secret Sanitization**: Automatically strips ambient tokens (`AWS_SECRET_ACCESS_KEY`, `NPM_TOKEN`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, `*KEY*`, `*TOKEN*`) from child process environments.
+- **Filesystem Secret Masking**: Mounts empty `tmpfs` overlays over sensitive directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `/etc/shadow`), rendering them invisible to malicious scripts.
 
-*Note: Requires a Linux kernel with eBPF support (5.4+ recommended) and `bubblewrap` installed.*
+## 🚀 Installation & System Requirements
+
+Requires Linux with unprivileged user namespaces and `bubblewrap` installed (`pacman -S bubblewrap` or `apt install bubblewrap`).
 
 ```bash
-cargo install safepkg
+cargo build --release
+sudo cp target/release/safepkg /usr/local/bin/
 ```
 
 ## 📖 Usage
 
-Instead of running your package manager directly, wrap it with `safepkg`:
+### Basic Usage
+Wrap any package manager invocation with `safepkg`:
 
 ```bash
+# Sandboxed npm install with registry filtering
 safepkg npm install
+
+# Sandboxed pip install
+safepkg pip install -r requirements.txt
+
+# Air-gapped offline execution
+safepkg --offline cargo build
 ```
 
-### How it works under the hood:
-1. **Isolation**: `safepkg` spawns `npm` inside a `bubblewrap` container.
-2. **Restricted FS**: The container can only see your project folder. It cannot see `~/.ssh`, `~/.env`, or other sensitive system files.
-3. **Restricted Network**: Traffic is limited to trusted registries (e.g., registry.npmjs.org).
-4. **Active Guard**: An eBPF program (built with `Aya`) monitors for `execve` calls. If `node` tries to spawn `curl` or `bash` to an external server, the monitor triggers a kill switch.
+### Diagnostics & Inspection
 
-## 🛠️ Configuration
+```bash
+# Verify system namespace support, bubblewrap, and LSM availability
+safepkg verify
 
-You can define custom rules in `safepkg.toml`:
+# Audit environment variables to preview which secrets are stripped
+safepkg check-env
+
+# Generate a project configuration template
+safepkg init-config
+
+# Dry-run inspection of bubblewrap arguments
+safepkg --dry-run npm install
+```
+
+## 🛠️ Configuration (`.safepkg.toml`)
+
+SafePkg loads configuration hierarchically:
+1. Local project file: `./.safepkg.toml` or `./safepkg.toml`
+2. User global config: `~/.config/safepkg/config.toml`
+3. Built-in `strict` defaults
 
 ```toml
-[allow_list]
-domains = ["registry.npmjs.org", "github.com"]
-binaries = ["node", "npm", "gcc", "make"]
+profile = "strict"
 
-[deny_list]
-paths = ["/etc/shadow", "~/.ssh", "~/.aws"]
+[network]
+# Set to false to sever outbound network during build/install script execution
+allow_during_build = false
+
+# Permitted registries and domains for dependency downloads
+allowed_domains = [
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "crates.io",
+    "github.com",
+    "api.github.com"
+]
+
+[filesystem]
+# Sensitive locations masked with empty tmpfs inside sandbox
+masked_paths = [
+    "~/.ssh",
+    "~/.aws",
+    "~/.gnupg",
+    "~/.netrc",
+    "~/.config/gh",
+    "~/.docker",
+    "/etc/shadow",
+    "/root"
+]
+
+# Additional mounts if needed
+extra_ro_paths = []
+extra_rw_paths = []
+
+[env]
+# Automatically strip ambient API keys, tokens, and passwords
+strip_secrets = true
+extra_blocked = []
+extra_allowed = []
 ```
 
 ## 🧪 Testing & Verification
 
-You can verify that SafePkg is working correctly using the following methods:
+Run the automated test suite across all workspace crates:
 
-### 1. Logic Verification (Local/macOS)
-Verify the core security engine logic even without a Linux kernel:
 ```bash
-# Run tests from the project root
-cargo test
-```
-This will run the **Security Scenario Test**, demonstrating how SafePkg identifies and blocks high-risk binaries like `curl` and `nc` while allowing trusted ones like `npm`.
-
-### 2. Sandbox Verification (Linux)
-Test the filesystem isolation on a Linux machine:
-```bash
-# This should FAIL (Access Denied)
-safepkg cat ~/.ssh/id_rsa
-
-# This should SUCCEED (Current dir is writeable)
-safepkg touch verification.txt
+cargo test --workspace
 ```
 
-### 3. eBPF Monitor Verification (Linux)
-Test the real-time guard against malicious scripts:
-1. Create a `package.json` with: `"postinstall": "curl http://evil.com"`
-2. Run `safepkg npm install`
-3. **Result**: SafePkg will detect the unauthorized `curl` execution via eBPF and terminate the process immediately.
-
-For more details, see the [Testing Strategy](./testing_strategy.md).
-
-## 🛠️ Project Mandates
-
-### Testing Mandate
-**Every function written for `safepkg` MUST have a corresponding unit test.**
-- This is a non-negotiable rule to ensure the security and reliability of the tool.
-- Unit tests should be colocated in the same file using `#[cfg(test)]` or in a sibling `tests/` directory.
-
-### Implementation Guidelines
-- **Language**: Rust
-- **Sandbox**: Bubblewrap (bwrap) for Linux.
-- **Monitoring**: eBPF (Aya) for Linux.
-- **macOS Strategy**: The core logic is built for Linux. Local testing on macOS should use mocking or Docker.
+The test suite validates:
+- **`safepkg-core`**: Strict TOML parsing, path resolution, manager classification, and environment secret sanitization.
+- **`safepkg-proxy`**: HTTP/HTTPS CONNECT tunnel filtering, subdomain wildcard matching, and connection termination upon violation.
+- **`safepkg-sandbox`**: Bubblewrap argument compilation, network namespace toggles, and sensitive path masking.
 
 ## 📜 License
 
