@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Setup Node.js for npm supply-chain tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install bubblewrap and ensure unprivileged userns for bwrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if ! bwrap --unshare-all --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 --proc /proc --dev /dev -- /usr/bin/true 2>/dev/null; then
+            echo "Enabling unprivileged userns for bwrap on ubuntu-24.04 runner"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full workspace unit tests
+        run: cargo test --workspace --lib
+
+      - name: Run sandbox escape E2E tests
+        run: cargo test -p safepkg --test security_e2e -- --nocapture
+
+      - name: Run simulated supply-chain attack integration tests (npm & cargo)
+        run: cargo test -p safepkg --test supply_chain_attack -- --nocapture
+
+      - name: Run system verification diagnostics
+        run: |
+          OUTPUT=$(cargo run --bin safepkg -- verify)
+          echo "$OUTPUT"
+          echo "$OUTPUT" | grep -q "Unprivileged user + network namespaces verified"
+
+  build-release:
+    needs: lint-and-test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build static release binary
+        run: cargo build --release --target x86_64-unknown-linux-musl --bin safepkg
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: safepkg-linux-x86_64-musl
+          path: target/x86_64-unknown-linux-musl/release/safepkg
