@@ -1,10 +1,11 @@
 [workspace]
 members = [
     "userspace",
-    "common",
     "crates/safepkg-core",
     "crates/safepkg-proxy",
     "crates/safepkg-sandbox",
+    "crates/safepkg-audit",
+    "crates/safepkg-shim",
 ]
 resolver = "2"
 
