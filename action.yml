@@ -1,0 +1,52 @@
+name: "SafePkg Supply-Chain Sandbox"
+description: "Run package managers (npm, yarn, pnpm, pip, uv, cargo) inside an unprivileged two-phase containment sandbox with SARIF reporting."
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  command:
+    description: "Package manager command to execute inside SafePkg (e.g., 'npm ci', 'pip install -r requirements.txt', 'cargo build --locked')"
+    required: true
+  profile:
+    description: "Policy profile ('strict' or 'permissive')"
+    required: false
+    default: "strict"
+  sarif-output:
+    description: "Optional path to write SARIF 2.1.0 report"
+    required: false
+    default: "safepkg-report.sarif"
+  json-output:
+    description: "Optional path to write JSON audit report"
+    required: false
+    default: "safepkg-report.json"
+  fallback-lsm:
+    description: "Use Landlock+seccomp fallback if user namespaces are restricted on the runner"
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Ensure bubblewrap and build safepkg
+      shell: bash
+      run: |
+        if ! command -v bwrap >/dev/null 2>&1; then
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+        fi
+        cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml" --bin safepkg
+
+    - name: Execute sandboxed command
+      shell: bash
+      run: |
+        EXTRA_FLAGS=()
+        if [ "${{ inputs.fallback-lsm }}" = "true" ]; then
+          EXTRA_FLAGS+=(--fallback-lsm)
+        fi
+        "${{ github.action_path }}/target/release/safepkg" \
+          --profile "${{ inputs.profile }}" \
+          --fail-on-violation \
+          --report-json "${{ inputs.json-output }}" \
+          --sarif "${{ inputs.sarif-output }}" \
+          "${EXTRA_FLAGS[@]}" \
+          -- ${{ inputs.command }}
