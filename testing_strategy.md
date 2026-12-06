@@ -1,46 +1,29 @@
 # Testing Strategy: SafePkg
 
-To ensure the security and reliability of `safepkg`, we will implement a multi-layered testing strategy focusing on sandbox integrity, eBPF monitor accuracy, and kill-switch responsiveness.
+SafePkg verifies its containment guarantees through layered unit tests, proxy protocol/SSRF tests, and real Linux sandbox integration tests (`userspace/tests/security_e2e.rs`).
 
-## 0. Development Mandate: Test-Driven Development (TDD)
-**Every function written for `safepkg` MUST have a corresponding unit test.**
+## 1. Unit & Component Tests
+- **`safepkg-core`**: Schema v2 TOML parsing (`deny_unknown_fields`), hierarchical config layering, allowlist-first environment sanitization, multi-flag CLI subcommand detection, and two-phase `ExecutionPlan` compilation.
+- **`safepkg-proxy`**: Authority & IPv6 parsing, `Host`/URI smuggling rejection, IPv4/IPv6 SSRF range rejection, Unix domain socket filtering, and `fail_fast` abort channel triggers.
+- **`safepkg-sandbox`**: Mount precedence invariants (masked paths always mounted after `project_dir` bind), `--unshare-net` UDS preservation, Landlock ABI detection, and seccomp availability.
+- **`safepkg-audit` & `safepkg-shim`**: Pre/post workspace diff detection, SARIF 2.1.0 generation, and PATH shim resolution.
 
-*   **Granular Testing**: No function is too small. Whether it's a path utility, a TOML parser, or an eBPF event decoder, it must be verified.
-*   **Proof of Correctness**: For every feature or bug fix, a test must be written *before* or *during* implementation to prove the logic works as intended.
-*   **Coverage**: We will use `cargo-tarpaulin` to monitor code coverage, aiming for 100% coverage on core security logic.
+## 2. End-to-End Security & Supply-Chain Attack Tests
+- **`userspace/tests/security_e2e.rs`**:
+  - **Secret Env & File Masking**: Verifies `AWS_SECRET_ACCESS_KEY`, `ENCRYPTION_KEY`, `DATABASE_URL`, `./.env`, `./.env.*`, and `./.git/hooks/*` are invisible inside the sandbox.
+  - **Protected Workspace Write Gate**: Verifies writes to `src/` trigger a policy failure and `SAFEPKG002` SARIF result.
+  - **Air-Gap Network Isolation**: Verifies outbound TCP to host loopback fails under `--offline` (`--unshare-net`).
+  - **UDS Proxy Bypass Resistance**: Verifies raw sockets ignoring `HTTP_PROXY` fail (`ENETUNREACH`), while unauthorized `CONNECT` requests return `403` and trigger fail-fast termination.
+  - **Seccomp Syscall Confinement**: Verifies `unshare --user` is blocked inside the sandbox.
+  - **Two-Phase Lifecycle Separation**: Verifies Phase 1 receives the UDS proxy while Phase 2 runs with `HTTP_PROXY` unset and `/run/safepkg/proxy.sock` absent.
+- **`userspace/tests/supply_chain_attack.rs`** (with fixtures in `userspace/tests/fixtures/`):
+  - **Malicious `npm` `postinstall` Attack (`evil-npm-pkg`)**: Packs a real `.tgz` dependency with a `postinstall` worm attempting env credential harvesting, `.env`/`.git/hooks` reading, TCP exfiltration, `unshare` escape, and `src/` + `.git/hooks` tampering.
+  - **Malicious Cargo `build.rs` Attack (`evil-cargo-crate`)**: Runs `safepkg cargo build` on a crate whose `build.rs` attempts credential harvesting, file theft, TCP exfiltration, and `src/lib.rs` tampering during Phase 2.
 
-## 1. Unit Testing (Rust)
-...
-*   **Rule Engine**: Test the TOML parser and the logic that determines if a syscall or path is allowed.
-*   **Path Normalization**: Ensure that malicious paths (e.g., `../../.ssh`) are correctly resolved and blocked.
-*   **Metadata Parsing**: Test the extraction of package names and versions from `package.json`.
+## 3. Running Verification
 
-## 2. Sandbox Verification (Integration Tests)
-We will use automated tests to verify that `bubblewrap` is correctly isolating the environment.
-*   **FS Isolation Test**: Run a command like `safepkg cat ~/.ssh/id_rsa` and verify it returns "File not found" or "Permission denied".
-*   **Network Isolation Test**: Run `safepkg curl http://google.com` and verify it fails, while `safepkg curl https://registry.npmjs.org` succeeds.
-*   **Read-Only Test**: Try to `touch` a file in `/usr/bin` within the sandbox and verify it fails.
-
-## 3. eBPF Monitoring & Kill-Switch Tests
-This is the core of the tool. We will create "Safe Malware" packages for testing.
-*   **The "Shadow Spawner" Test**: Create a local npm package with a `postinstall` script: `"sh -c 'curl http://malicious-site.com'`.
-    *   *Expected Result*: `safepkg` should detect the `execve` for `curl`, kill the entire process tree, and return a non-zero exit code with a "Malicious Activity Detected" warning.
-*   **The "Sensitive Read" Test**: A `postinstall` script that tries to read `/etc/passwd`.
-    *   *Expected Result*: Even if the sandbox misses it, the eBPF monitor should catch the `openat` call and block/kill it.
-*   **The "Obfuscated Script" Test**: A script that uses `base64` to hide a `curl` command.
-    *   *Expected Result*: The eBPF monitor sees the *resultant* `execve` call, bypassing any string-based obfuscation.
-
-## 4. Performance Benchmarking
-*   Compare `npm install` vs `safepkg npm install` on a large project (e.g., a React app).
-*   Target: Overhead should be less than 5-10% in most cases.
-
-## 5. OS Compatibility Matrix
-Test against various Linux distributions to ensure eBPF CO-RE (Compile Once – Run Everywhere) works:
-*   Ubuntu 20.04/22.04/24.04
-*   Fedora / RHEL
-*   Debian (Stable/Testing)
-*   Arch Linux
-
-## 6. CI/CD Pipeline
-*   Use **GitHub Actions** with a custom runner that has `bpf` permissions enabled.
-*   Automated regression tests for every PR to ensure new features don't break the security guardrails.
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```

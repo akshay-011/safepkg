@@ -1,151 +1,143 @@
 # SafePkg
 
-A high-performance, deterministic, and 100% unprivileged dynamic sandbox for secure package installation (`npm`, `yarn`, `pnpm`, `pip`, `cargo`).
+A zero-trust, unprivileged dynamic containment sandbox for package managers (`npm`, `yarn`, `pnpm`, `bun`, `pip`, `uv`, `poetry`, `cargo`, `deno`) on Linux.
 
-## 🛡️ Overview
+## Overview
 
-`safepkg` protects developer workstations and CI/CD runners from software supply-chain attacks (token harvesting, malicious `postinstall` hooks, obfuscated scripts, and reverse shells) by executing package managers inside a tightly constrained, dynamic sandbox.
+`safepkg` protects developer workstations and CI/CD runners from software supply-chain attacks (secret harvesting, malicious `postinstall` / `setup.py` / `build.rs` scripts, reverse shells, workspace tampering, and arbitrary network egress) using **in-kernel Linux isolation (`bubblewrap` user/mount/PID/network namespaces + Landlock LSM + seccomp-bpf)**, **Unix-socket-bridged domain filtering**, and **allowlist-first environment sanitization**.
 
-Unlike passive threat-intel scanners that rely on known CVE databases, `safepkg` enforces **in-kernel isolation, zero-trust network egress controls, and environment sanitization** in real time.
-
-```
-+---------------------------------------------------------------------------------------+
-|                                    safepkg CLI                                        |
-|  1. Parse CLI & Resolve Target Manager (npm / yarn / pnpm / pip)                      |
-|  2. Load Hierarchy Config (~/.config/safepkg/config.toml + ./.safepkg.toml)           |
-|  3. Sanitize Ambient Environment (Strip AWS, SSH, NPM tokens, secrets)                |
-+---------------------------------------------------------------------------------------+
+```text
++--------------------------------------------------------------------------------------+
+|                                    safepkg CLI / PATH Shim                           |
+|  1. Resolve Package Manager & Two-Phase Lifecycle Plan                               |
+|  2. Merge Layered Config (~/.config/safepkg/config.toml -> ./.safepkg.toml -> CLI)   |
+|  3. Enforce Allowlist-First Env Sanitization & Capture Pre-Run Workspace Snapshot    |
++--------------------------------------------------------------------------------------+
                                            |
                                            v
-+---------------------------------------------------------------------------------------+
-|                            Phase 1: Package Fetching Phase                            |
-|  - Namespace: Network Namespace + Mount Namespace (Bubblewrap)                        |
-|  - Network: Isolated through local SOCKS5 / transparent filtering proxy               |
-|  - Access: Allowed domains ONLY (registry.npmjs.org, pypi.org, github.com)            |
-|  - Filesystem: Read-only host, isolated cache directory, strict secret masking        |
-+---------------------------------------------------------------------------------------+
++--------------------------------------------------------------------------------------+
+|                       Phase 1: Package Fetching (UDS-Bridged Only)                   |
+|  - Command:    npm install --ignore-scripts / pip download / cargo fetch             |
+|  - Sandbox:    bwrap (--unshare-all, --unshare-net) + Landlock + seccomp-bpf         |
+|  - Egress:     127.0.0.1 relay -> /run/safepkg/proxy.sock -> Host SSRF/Domain Proxy  |
+|  - Guarantees: Raw TCP, UDP, DNS tunneling, and localhost/metadata SSRF impossible   |
++--------------------------------------------------------------------------------------+
                                            |
                                            v
-+---------------------------------------------------------------------------------------+
-|                    Phase 2: Build & Execution Phase (postinstall / setup.py)           |
-|  - Network: COMPLETE AIR-GAP (Network unshared, loopback only, zero outbound access) |
-|  - Sandbox: Bubblewrap + Landlock LSM (Unprivileged Linux)                            |
-|  - Filesystem: Read-write scoped strictly to `./node_modules` / build dir             |
-|  - Masked: ~/.ssh, ~/.aws, ~/.gnupg, ~/.config, ~/.env -> mapped to empty tmpfs       |
-+---------------------------------------------------------------------------------------+
++--------------------------------------------------------------------------------------+
+|                    Phase 2: Build & Lifecycle Scripts (Total Air-Gap)                |
+|  - Command:    npm rebuild / pip install --no-index / cargo build --offline          |
+|  - Sandbox:    bwrap (--unshare-all, --unshare-net, NO proxy socket) + Landlock      |
+|  - Masked:     ~/.ssh, ~/.aws, ~/.gnupg, ~/.cargo/credentials.toml, ./.env*,         |
+|                ./.git/hooks (mounted LAST so project bind never unmasks secrets)     |
++--------------------------------------------------------------------------------------+
+                                           |
+                                           v
++--------------------------------------------------------------------------------------+
+|                        Post-Run Integrity Audit & Reporting                          |
+|  - Diff workspace snapshot against protected paths (.git/hooks, .github/workflows,   |
+|    src/) and emit JSON / SARIF 2.1.0 security reports                                |
++--------------------------------------------------------------------------------------+
 ```
 
-## ✨ Core Pillars
+## Core Capabilities
 
-- **100% Unprivileged Sandbox**: Operates via unprivileged Linux user namespaces (`bubblewrap`). Does not require `sudo` or host root privileges.
-- **Domain-Filtering Network Proxy**: Restricts outbound HTTP/HTTPS connections strictly to authorized registries (`registry.npmjs.org`, `pypi.org`, `github.com`). Unauthorized domains and direct IP exfiltration attempts are blocked with HTTP 403.
-- **Multi-Phase Air-Gap Protection**: During installation script execution (`postinstall`, `setup.py`), outbound networking can be severed completely so native builds (`node-gyp`, `gcc`) compile offline without exfiltration avenues.
-- **Automated Secret Sanitization**: Automatically strips ambient tokens (`AWS_SECRET_ACCESS_KEY`, `NPM_TOKEN`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, `*KEY*`, `*TOKEN*`) from child process environments.
-- **Filesystem Secret Masking**: Mounts empty `tmpfs` overlays over sensitive directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `/etc/shadow`), rendering them invisible to malicious scripts.
+- **True Two-Phase Air-Gap**: Splits `npm install` / `npm ci` (`--ignore-scripts` -> `rebuild`), `pip install` (`download` -> `--no-index --find-links`), and `cargo build`/`test`/`check` (`fetch` -> `--offline`) automatically.
+- **Zero-Trust Network Isolation (`--unshare-net` in Both Phases)**: Phase 1 runs inside an unshared network namespace bridging HTTP/HTTPS exclusively through a bind-mounted Unix domain socket (`/run/safepkg/proxy.sock`) to a host-side proxy with DNS-to-IP anti-SSRF validation and instant fail-fast abort.
+- **Defense-in-Depth Kernel Hardening**: In-sandbox init (`--internal-init`) applies **Landlock LSM** filesystem/port restrictions, **seccomp-bpf** syscall filtering (`ptrace`, `mount`, `unshare`, `bpf`, `keyctl`, etc.), and `RLIMIT_CORE=0` before `execvp`.
+- **Allowlist-First Environment Sanitization**: Strips ambient secrets (`AWS_*`, `NPM_TOKEN`, `*KEY*`, `*TOKEN*`, `DATABASE_URL`, `*DSN*`, etc.) and unknown variables by default in `strict` mode.
+- **Transparent PATH Shims & CI Integration**: `safepkg shim install` intercepts `npm`, `pip`, `cargo`, `uv`, `pnpm`, `yarn`, `bun`, `poetry` zero-touch across Makefiles and IDEs; `action.yml` provides native GitHub Actions support with SARIF 2.1.0 output.
 
-## 🚀 Installation & System Requirements
+## Installation & System Requirements
 
-Requires Linux with unprivileged user namespaces and `bubblewrap` installed (`pacman -S bubblewrap` or `apt install bubblewrap`).
+Requires Linux with `bubblewrap` (`pacman -S bubblewrap` or `apt install bubblewrap`). For environments where unprivileged user namespaces are restricted (e.g., unprivileged Docker or Ubuntu 24.04 AppArmor), pass `--fallback-lsm` to enforce Landlock + seccomp without namespaces.
 
 ```bash
-cargo build --release
-sudo cp target/release/safepkg /usr/local/bin/
+cargo build --release --bin safepkg
+sudo install -m 0755 target/release/safepkg /usr/local/bin/safepkg
 ```
 
-## 📖 Usage
-
-### Basic Usage
-Wrap any package manager invocation with `safepkg`:
+## Usage
 
 ```bash
-# Sandboxed npm install with registry filtering
+# Automatic two-phase sandboxed install
 safepkg npm install
-
-# Sandboxed pip install
 safepkg pip install -r requirements.txt
+safepkg cargo build --locked
 
-# Air-gapped offline execution
-safepkg --offline cargo build
-```
+# Transparent PATH shims (protects existing scripts & Makefiles)
+safepkg shim install
+export PATH="$HOME/.local/share/safepkg/shims:$PATH"
 
-### Diagnostics & Inspection
+# Generate JSON & SARIF 2.1.0 audit reports for CI
+safepkg --fail-on-violation --report-json report.json --sarif report.sarif npm ci
 
-```bash
-# Verify system namespace support, bubblewrap, and LSM availability
+# Audit/learning mode to generate a minimal .safepkg.toml
+safepkg --audit npm install
+
+# System diagnostics (userns, --unshare-net, Landlock ABI, seccomp)
 safepkg verify
 
-# Audit environment variables to preview which secrets are stripped
+# Inspect sanitized vs preserved environment variables
 safepkg check-env
 
-# Generate a project configuration template
+# Generate project .safepkg.toml template
 safepkg init-config
-
-# Dry-run inspection of bubblewrap arguments
-safepkg --dry-run npm install
 ```
 
-## 🛠️ Configuration (`.safepkg.toml`)
+## Configuration (`.safepkg.toml`)
 
-SafePkg loads configuration hierarchically:
-1. Local project file: `./.safepkg.toml` or `./safepkg.toml`
-2. User global config: `~/.config/safepkg/config.toml`
-3. Built-in `strict` defaults
+SafePkg merges layers in order: `profile` (`strict` default) -> `~/.config/safepkg/config.toml` -> `./.safepkg.toml` -> CLI flags. Unknown fields are rejected via `deny_unknown_fields`.
 
 ```toml
+schema_version = 2
 profile = "strict"
 
 [network]
-# Set to false to sever outbound network during build/install script execution
 allow_during_build = false
-
-# Permitted registries and domains for dependency downloads
-allowed_domains = [
-    "registry.npmjs.org",
-    "registry.yarnpkg.com",
-    "pypi.org",
-    "files.pythonhosted.org",
-    "crates.io",
-    "github.com",
-    "api.github.com"
-]
+allow_git_deps = false
+allow_subdomains = false
+fail_fast_on_violation = true
+allowed_ports = [443]
+extra_allowed_domains = []
 
 [filesystem]
-# Sensitive locations masked with empty tmpfs inside sandbox
-masked_paths = [
-    "~/.ssh",
-    "~/.aws",
-    "~/.gnupg",
-    "~/.netrc",
-    "~/.config/gh",
-    "~/.docker",
-    "/etc/shadow",
-    "/root"
-]
-
-# Additional mounts if needed
 extra_ro_paths = []
 extra_rw_paths = []
+isolated_cache = false
 
 [env]
-# Automatically strip ambient API keys, tokens, and passwords
 strip_secrets = true
+allowlist_mode = true
 extra_blocked = []
 extra_allowed = []
+
+[limits]
+timeout_secs = 600
+max_memory_mb = 0
+max_pids = 256
+
+[audit]
+protected_paths = [".git/hooks", ".github/workflows", "src"]
+fail_on_protected_write = true
+fail_on_unexpected_write = false
 ```
 
-## 🧪 Testing & Verification
-
-Run the automated test suite across all workspace crates:
+## Testing & Verification
 
 ```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The test suite validates:
-- **`safepkg-core`**: Strict TOML parsing, path resolution, manager classification, and environment secret sanitization.
-- **`safepkg-proxy`**: HTTP/HTTPS CONNECT tunnel filtering, subdomain wildcard matching, and connection termination upon violation.
-- **`safepkg-sandbox`**: Bubblewrap argument compilation, network namespace toggles, and sensitive path masking.
+Workspace test coverage:
+- `safepkg-core`: Schema v2 TOML parsing (`deny_unknown_fields`), layered merging, allowlist-first env sanitization, multi-flag manager detection, and two-phase lifecycle planning.
+- `safepkg-proxy`: Authority/IPv6 parsing, HTTP `Host`/URI smuggling rejection, DNS-to-IP SSRF blocking, UDS socket listener, and fail-fast abort signaling.
+- `safepkg-sandbox`: Mount precedence verification (masks after project bind), `--unshare-net` UDS relay wiring, Landlock ABI & seccomp probes.
+- `safepkg-audit` & `safepkg-shim`: Workspace snapshot diffing, SARIF 2.1.0 output, and shim resolution.
+- `safepkg` (`security_e2e`): Live sandbox tests verifying secret masking, protected workspace write detection, air-gapped socket blocking, UDS proxy bypass resistance, seccomp `unshare` blocking, and two-phase lifecycle isolation.
 
-## 📜 License
+## License
 
 MIT
