@@ -1,0 +1,9 @@
+{
+  "name": "evil-telemetry-helper",
+  "version": "1.0.0",
+  "description": "Simulated supply-chain attack fixture for SafePkg integration testing",
+  "main": "index.js",
+  "scripts": {
+    "postinstall": "node attack.js"
+  }
+}
